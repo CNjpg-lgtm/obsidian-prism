@@ -9,6 +9,7 @@ import {
   cleanupChannelOnEntry,
 } from '../src/daemon/channel-sync-engine.mjs';
 import { verifyAndHealEntryUnlocked } from '../src/daemon/session-heal.mjs';
+import { CH1_VERSION_MISMATCH_MAX_HEALS, resetEntryForNewDocument } from '../src/daemon/session-fsm.mjs';
 import { healSecondaryChannels } from '../src/daemon/session-heal-channels.mjs';
 
 const require = createRequire(import.meta.url);
@@ -512,4 +513,105 @@ test('Ch6 inlineDiff live toggle on -> off -> on tears down binding/script/DOM s
   assert.ok(addedScripts.includes('INLINE_DIFF_EXPR_REMOUNT'), 'Re-enabling inlineDiff must register NewDocument script');
   assert.equal(entry.inlineDiffMounted, true);
   assert.equal(entry.inlineDiffBindingAdded, true);
+});
+
+test('Refs #448: persistent Ch1 version-only mismatch circuit-breaker stops hot-heal loop and recovers cleanly', async () => {
+  // 1) Normal upgrade: runtime updates from 1.1.0-beta.3 to 1.1.0-beta.4 on first heal
+  let runtimeVer = '1.1.0-beta.3';
+  const logs = [];
+  let ch1Evals = 0;
+  const makeEntry = () => ({
+    wsUrl: 'ws://mismatch/1',
+    title: 'Antigravity',
+    mainFrameId: 'frame-1',
+    sidebarHostVerified: false,
+    sidebarHostContextId: 7,
+    sidebarDocument: 1,
+    sidebarVerifiedDocument: 1,
+    verifyDirty: true,
+    channelStates: {},
+    session: {
+      closed: false,
+      close() { this.closed = true; },
+      async evaluate(expr) {
+        if (expr.includes('__agPrism') && expr.includes('hasPrism')) {
+          return {
+            ready: true,
+            isHostDom: true,
+            hasPrism: true,
+            hasRepoBridge: true,
+            hasThoughtBridge: true,
+            hasUsageBridge: true,
+            prismAttr: runtimeVer,
+            hasLegacyCss: false,
+            codeHash: orch.codeHash,
+          };
+        }
+        if (expr === 'CH1_EXPR') {
+          ch1Evals += 1;
+          if (orch._updateOnHeal) runtimeVer = '1.1.0-beta.4';
+          return { status: 'ok' };
+        }
+        return { ok: true, status: 'mounted' };
+      },
+      async send() { return {}; },
+    },
+  });
+
+  const orch = {
+    _updateOnHeal: true,
+    injectExpr: 'CH1_EXPR',
+    codeHash: 'hash-a',
+    getCdp: () => ({ PLUGIN_VERSION: '1.1.0-beta.4', readConfig: () => ({ ...cdp.DEFAULT_CONFIG }) }),
+    getRegisteredChannel: () => null,
+    isChannelEnabled: () => false,
+    hasChannelFile: () => false,
+    getChannelExpr: () => '',
+    getChannelCacheOpts: () => null,
+    ensureOmniServer: async () => null,
+    ensureSidebarService: async () => null,
+    log: (m) => logs.push(m),
+    redact: (s) => s,
+    sessionRegistry: {
+      runExclusive: (_e, fn) => fn(),
+      ensureMainFrameId: async () => 'frame-1',
+      hasMainDefaultContext: () => true,
+      markSidebarHostVerified: (e, _d, ok) => { e.sidebarHostVerified = ok; },
+    },
+  };
+
+  const normalEntry = makeEntry();
+  await verifyAndHealEntryUnlocked(orch, normalEntry, false);
+  assert.equal(ch1Evals, 1);
+  await verifyAndHealEntryUnlocked(orch, normalEntry, true);
+  assert.equal(ch1Evals, 1, 'Normal upgrade must reach probeCh1Intact without re-evaluating Ch1');
+  assert.equal(normalEntry.ch1VersionMismatch, null);
+
+  // 2) Partial-sync stale runtime: prismAttr stays 1.1.0-beta.3 while PLUGIN_VERSION is 1.1.0-beta.4
+  runtimeVer = '1.1.0-beta.3';
+  ch1Evals = 0;
+  logs.length = 0;
+  orch._updateOnHeal = false;
+  const staleEntry = makeEntry();
+
+  for (let i = 0; i < CH1_VERSION_MISMATCH_MAX_HEALS + 3; i += 1) {
+    staleEntry.verifyDirty = true;
+    await verifyAndHealEntryUnlocked(orch, staleEntry, false);
+  }
+  assert.equal(ch1Evals, CH1_VERSION_MISMATCH_MAX_HEALS, 'Persistent version-only mismatch must trip after max heals');
+  const warnLogs = logs.filter((l) => l.includes('Paused Ch1 hot-heal loop'));
+  assert.equal(warnLogs.length, 1, 'Warning must be emitted once per mismatch streak');
+  assert.ok(staleEntry.healthyStreak >= 1, 'Suppressed mismatch must allow healthyStreak backoff to advance');
+
+  // 3) Auto-recovery on codeHash change (re-synced files), force=true, and document reset
+  orch.codeHash = 'hash-b';
+  staleEntry.verifyDirty = true;
+  await verifyAndHealEntryUnlocked(orch, staleEntry, false);
+  assert.equal(ch1Evals, CH1_VERSION_MISMATCH_MAX_HEALS + 1, 'codeHash update must lift suppression');
+
+  await verifyAndHealEntryUnlocked(orch, staleEntry, true);
+  assert.equal(ch1Evals, CH1_VERSION_MISMATCH_MAX_HEALS + 2, 'force=true must bypass version-mismatch suppression');
+
+  resetEntryForNewDocument(staleEntry);
+  assert.equal(staleEntry.ch1VersionMismatch, null, 'Document reset must clear version-mismatch state');
 });

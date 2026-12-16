@@ -16,6 +16,7 @@ const {
 } = require('../utils/sync-manifest.cjs');
 
 const INSTALL_MANIFEST_FILENAME = 'install-manifest.json';
+const DEFERRED_COMMIT_METADATA_PATHS = new Set(['package.json', 'plugin.json', INSTALL_MANIFEST_FILENAME]);
 const INSTALL_MANIFEST_SCHEMA_VERSION = 2;
 const INSTALL_MANIFEST_LAYOUT_VERSION = 2;
 const VALID_SCOPES = Object.freeze(['install', 'plugin', 'both']);
@@ -497,9 +498,13 @@ function applyManifestAtomicUpgrade({
       }
     }
 
-    // Stage 3: 原子替换到位（退避重试）+ obsoletePaths 精准清扫
-    for (let idx = 0; idx < deployPlan.length; idx++) {
-      const item = deployPlan[idx];
+    // Stage 3: 原子替换到位（先提交运行时文件，版本元数据最后提交，退避重试）+ obsoletePaths 精准清扫
+    const commitPlan = [
+      ...deployPlan.filter((item) => !DEFERRED_COMMIT_METADATA_PATHS.has(item.entry.path)),
+      ...deployPlan.filter((item) => DEFERRED_COMMIT_METADATA_PATHS.has(item.entry.path)),
+    ];
+    for (let idx = 0; idx < commitPlan.length; idx++) {
+      const item = commitPlan[idx];
       if (typeof hooks.beforeCommitFile === 'function') hooks.beforeCommitFile(item.entry.path, idx, item);
       assertNoSymlinkRelative(absTarget, item.entry.path);
       fs.mkdirSync(path.dirname(item.destAbs), { recursive: true });

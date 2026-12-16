@@ -29,6 +29,7 @@ export const CHANNEL_FSM_STATES = Object.freeze({
 });
 
 export const AWAITING_DOM_MAX_ATTEMPTS = 3;
+export const CH1_VERSION_MISMATCH_MAX_HEALS = 2;
 export const CHANNEL_CIRCUIT_FAIL_THRESHOLD = 3;
 export const CHANNEL_CIRCUIT_BASE_COOLDOWN_MS = 30_000;
 export const CHANNEL_CIRCUIT_MAX_COOLDOWN_MS = 300_000;
@@ -68,6 +69,9 @@ export function ensureEntryFsm(entry) {
   }
   if (typeof entry.appliedConfigSeq !== 'number') {
     entry.appliedConfigSeq = 0;
+  }
+  if (entry.ch1VersionMismatch === undefined) {
+    entry.ch1VersionMismatch = null;
   }
   return entry;
 }
@@ -173,6 +177,73 @@ export function shouldHoldAwaitingDomReinject(entry) {
   return !entry._domReadySignal;
 }
 
+export function resetCh1VersionMismatchState(entry) {
+  if (entry && typeof entry === 'object') {
+    entry.ch1VersionMismatch = null;
+  }
+}
+
+export function isCh1VersionOnlyMismatch(probe, expectedVersion, expectedCodeHash = '') {
+  const expVer = typeof expectedVersion === 'string' ? expectedVersion.trim() : '';
+  const obsVer = typeof probe?.prismAttr === 'string' ? probe.prismAttr.trim() : '';
+  if (!probe || !expVer || !obsVer || obsVer === expVer) return false;
+  const codeHashMatches = !(expectedCodeHash && probe.codeHash && probe.codeHash !== expectedCodeHash);
+  return Boolean(
+    probe.hasPrism &&
+      probe.hasRepoBridge &&
+      probe.hasThoughtBridge &&
+      probe.hasUsageBridge &&
+      !probe.hasLegacyCss &&
+      codeHashMatches
+  );
+}
+
+export function recordCh1VersionMismatchHeal(
+  entry,
+  { observedVersion = '', expectedVersion = '', codeHash = '', now = Date.now() } = {}
+) {
+  if (!entry || typeof entry !== 'object') return null;
+  ensureEntryFsm(entry);
+  const obs = String(observedVersion || '');
+  const exp = String(expectedVersion || '');
+  const hash = String(codeHash || '');
+  const cur = entry.ch1VersionMismatch;
+  if (cur && cur.observedVersion === obs && cur.expectedVersion === exp && cur.codeHash === hash) {
+    cur.heals += 1;
+    cur.lastHealAt = now;
+    return cur;
+  }
+  const next = {
+    observedVersion: obs,
+    expectedVersion: exp,
+    codeHash: hash,
+    heals: 1,
+    warned: false,
+    lastHealAt: now,
+  };
+  entry.ch1VersionMismatch = next;
+  return next;
+}
+
+export function shouldSuppressCh1VersionMismatchHeal(
+  entry,
+  { observedVersion = '', expectedVersion = '', codeHash = '' } = {}
+) {
+  const st = entry?.ch1VersionMismatch;
+  if (
+    !st ||
+    st.observedVersion !== String(observedVersion || '') ||
+    st.expectedVersion !== String(expectedVersion || '') ||
+    st.codeHash !== String(codeHash || '') ||
+    st.heals < CH1_VERSION_MISMATCH_MAX_HEALS
+  ) {
+    return { suppressed: false, shouldWarn: false, heals: st?.heals || 0 };
+  }
+  const shouldWarn = !st.warned;
+  if (shouldWarn) st.warned = true;
+  return { suppressed: true, shouldWarn, heals: st.heals };
+}
+
 /**
  * 主文档导航或上下文清空时重置窗口文档代际 FSM 状态及全部通道熔断器。
  */
@@ -182,6 +253,7 @@ export function resetEntryForNewDocument(entry) {
   entry.awaitingDomAttempts = 0;
   entry.awaitingDomDocGen = typeof entry.sidebarDocument === 'number' ? entry.sidebarDocument : 0;
   entry._domReadySignal = false;
+  resetCh1VersionMismatchState(entry);
   transitionEntryState(entry, ENTRY_FSM_STATES.PROBING_HOST, 'document-reset');
   resetAllChannelCircuits(entry);
 }

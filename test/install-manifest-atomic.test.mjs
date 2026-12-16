@@ -1085,3 +1085,38 @@ test('staged files accept equivalent Map, array and object inputs', () => {
     assert.throws(() => applyManifestAtomicUpgrade({ targetDir: path.join(dir, 'invalid'), stagedFiles: [null], manifest }), /Invalid staged file entry/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('Refs #448: applyManifestAtomicUpgrade commits runtime files before version metadata manifests', () => {
+  const dir = mkTmp('prism-meta-last-');
+  try {
+    const entries = [
+      { path: 'package.json', data: '{"version":"1.1.0-beta.5"}\n' },
+      { path: 'plugin.json', data: '{"version":"1.1.0-beta.5"}\n' },
+      { path: 'install-manifest.json', data: '{"version":"1.1.0-beta.5"}\n' },
+      { path: 'ui-runtime.js', data: 'const VERSION = "1.1.0-beta.5";\n' },
+      { path: 'src/daemon/session-heal.mjs', data: '// heal\n' },
+    ];
+    const manifest = buildInstallManifest({ version: '1.1.0-beta.5', entries });
+    const commitOrder = [];
+    const targetDir = path.join(dir, 'plugin');
+    applyManifestAtomicUpgrade({
+      targetDir,
+      stagedFiles: entries,
+      manifest,
+      _testHooks: {
+        beforeCommitFile(relPath) {
+          commitOrder.push(relPath);
+        },
+      },
+    });
+    assert.deepEqual(commitOrder, [
+      'src/daemon/session-heal.mjs',
+      'ui-runtime.js',
+      'install-manifest.json',
+      'package.json',
+      'plugin.json',
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

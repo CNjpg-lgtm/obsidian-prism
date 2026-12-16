@@ -15,6 +15,10 @@ import {
   recordEntryCh1Outcome,
   shouldHoldAwaitingDomReinject,
   isChannelInCooldown,
+  isCh1VersionOnlyMismatch,
+  resetCh1VersionMismatchState,
+  recordCh1VersionMismatchHeal,
+  shouldSuppressCh1VersionMismatchHeal,
 } from './session-fsm.mjs';
 import { CHANNEL_STATIC_SPECS } from './channel-coordinator.mjs';
 import {
@@ -138,11 +142,32 @@ export async function verifyAndHealEntryUnlocked(orch, entry, force = false) {
         !probe.hasLegacyCss &&
         !(orch.codeHash && probe.codeHash && probe.codeHash !== orch.codeHash)
     );
-    const needsCh1Heal = !probeCh1Intact;
+    const versionOnlyMismatch =
+      !probeCh1Intact && isCh1VersionOnlyMismatch(probe, cdp?.PLUGIN_VERSION, orch.codeHash);
+    if (probeCh1Intact || !versionOnlyMismatch) {
+      resetCh1VersionMismatchState(entry);
+    }
+    let versionMismatchSuppressed = false;
+    if (versionOnlyMismatch && !force) {
+      const guard = shouldSuppressCh1VersionMismatchHeal(entry, {
+        observedVersion: probe.prismAttr,
+        expectedVersion: cdp.PLUGIN_VERSION,
+        codeHash: orch.codeHash || '',
+      });
+      if (guard.suppressed) {
+        versionMismatchSuppressed = true;
+        if (guard.shouldWarn) {
+          orch.log?.(
+            `[!] Paused Ch1 hot-heal loop (runtime v${probe.prismAttr} !== plugin v${cdp.PLUGIN_VERSION}); possible partial update — run "node tools/install-plugin.cjs --install" to re-sync: ${orch.redact(entry.title)}`
+          );
+        }
+      }
+    }
+    const needsCh1Heal = !probeCh1Intact && !versionMismatchSuppressed;
 
     let healed = false;
     let deferredThisPass = false;
-    if (!needsCh1Heal && entry.sidebarHostVerified === false && probe.isHostDom) {
+    if (probeCh1Intact && entry.sidebarHostVerified === false && probe.isHostDom) {
       reg.markSidebarHostVerified(entry, entry.sidebarDocument, true);
       recordEntryCh1Outcome(entry, { status: 'ok' }, entry.sidebarDocument);
     }
@@ -178,6 +203,14 @@ export async function verifyAndHealEntryUnlocked(orch, entry, force = false) {
       const healRes = await entry.session.evaluate(orch.injectExpr, false, 4500);
       reg.markSidebarHostVerified(entry, sidebarDocument, healRes?.status === 'ok');
       const ch1Outcome = recordEntryCh1Outcome(entry, healRes, sidebarDocument);
+      if (versionOnlyMismatch && healRes?.status === 'ok') {
+        recordCh1VersionMismatchHeal(entry, {
+          observedVersion: probe.prismAttr,
+          expectedVersion: cdp.PLUGIN_VERSION,
+          codeHash: orch.codeHash || '',
+          now,
+        });
+      }
 
       if (healRes && healRes.status === 'skipped-non-host') {
         await orch.teardownAllEntryChannelScripts(entry, entry.session, { markSkippedNonHost: true });
